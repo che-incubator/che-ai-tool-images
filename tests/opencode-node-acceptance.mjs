@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Red Hat, Inc.
 // SPDX-License-Identifier: EPL-2.0
-// Offline acceptance: exercise the relocated CLI, native bindings and provider path.
+// Offline runtime acceptance: the provider SDK is bundled; inference uses loopback.
 import assert from "node:assert/strict";
 import { mkdtemp, cp, mkdir, symlink, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -29,7 +29,7 @@ const env = {
   XDG_STATE_HOME: path.join(home, ".local/state"),
 };
 const children = new Set();
-function start(args, extra = {}, timeoutMs = 90000) {
+function start(args, extra = {}, timeoutMs = 90000, throttleStdout = false) {
   const proc = spawn(cli, args, {
     cwd: temp,
     env: { ...env, ...extra },
@@ -37,8 +37,17 @@ function start(args, extra = {}, timeoutMs = 90000) {
   });
   children.add(proc);
   let output = "";
+  let stdout = "";
+  let throttled = false;
   proc.stdout.on("data", (data) => {
+    stdout += data;
     output += data;
+    if (throttleStdout && !throttled && stdout.includes("S390X_PORT_OK")) {
+      throttled = true;
+      // Simulate a slow pipe reader while the final JSON events are still being written.
+      proc.stdout.pause();
+      setTimeout(() => proc.stdout.resume(), 1000);
+    }
   });
   proc.stderr.on("data", (data) => {
     output += data;
@@ -48,17 +57,20 @@ function start(args, extra = {}, timeoutMs = 90000) {
       proc.kill("SIGKILL");
       reject(new Error(`Timed out: ${args.join(" ")}\n${output}`));
     }, timeoutMs);
-    proc.on("error", reject);
+    proc.on("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
     proc.on("close", (code) => {
       clearTimeout(timer);
       children.delete(proc);
-      resolve({ code, output });
+      resolve({ code, output, stdout });
     });
   });
   return { proc, done, output: () => output };
 }
-async function succeeds(args, expected, extra) {
-  const result = await start(args, extra).done;
+async function succeeds(args, expected, extra, throttleStdout = false) {
+  const result = await start(args, extra, 90000, throttleStdout).done;
   assert.equal(result.code, 0, result.output);
   assert.match(result.output, expected);
   return result;
@@ -75,6 +87,12 @@ try {
     new RegExp(`^${version.replaceAll(".", "\\.")}\\s*$`),
   );
   await succeeds(["--help"], /opencode run/);
+  // Close the reader before the CLI writes, as in a short-lived shell pipeline.
+  const closedPipe = start(["--help"]);
+  closedPipe.proc.stdout.destroy();
+  const help = await closedPipe.done;
+  assert.equal(help.code, 0, help.output);
+  assert.doesNotMatch(help.output, /EPIPE|Unhandled 'error'/);
   assert.notEqual(
     (await start(["--port-acceptance-invalid-flag"]).done).code,
     0,
@@ -190,7 +208,7 @@ try {
         model: "smoke",
       };
       res.write(
-        `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", content: "S390X_PORT_OK" }, finish_reason: null }] })}\n\n`,
+        `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", content: "S390X_PORT_OK" + "x".repeat(256 * 1024) }, finish_reason: null }] })}\n\n`,
       );
       res.write(
         `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`,
@@ -241,28 +259,30 @@ try {
   await new Promise((resolve) => reservation.listen(0, "127.0.0.1", resolve));
   const port = reservation.address().port;
   await new Promise((resolve) => reservation.close(resolve));
-  // The server stays up through the health check and the provider request, so
-  // give it more headroom than one-shot commands (emulated builders are slow).
+  // The server stays alive through startup and the provider request, including QEMU overhead.
   const server = start(
     ["serve", "--hostname", "127.0.0.1", "--port", String(port)],
     {},
     300000,
   );
   let healthy = false;
-  for (let i = 0; i < 100; i++) {
+  const healthDeadline = Date.now() + 90000;
+  while (Date.now() < healthDeadline) {
     try {
-      const response = await fetch(`http://127.0.0.1:${port}/global/health`);
+      const response = await fetch(`http://127.0.0.1:${port}/global/health`, {
+        signal: AbortSignal.timeout(2000),
+      });
       const health = await response.json();
       if (response.ok && health.healthy && health.version === version) {
         healthy = true;
         break;
       }
     } catch {}
-    if (server.proc.exitCode !== null) break;
+    if (server.proc.exitCode !== null || server.proc.signalCode !== null) break;
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
   assert(healthy, `OpenCode server failed health check: ${server.output()}`);
-  await succeeds(
+  const run = await succeeds(
     [
       "run",
       "--model",
@@ -272,6 +292,20 @@ try {
       "Return the acceptance marker",
     ],
     /S390X_PORT_OK/,
+    {},
+    true,
+  );
+  const events = run.stdout
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert(
+    events.some((event) => event.type === "step_finish"),
+    "Missing final step_finish JSON event",
+  );
+  assert(
+    run.stdout.includes("S390X_PORT_OK" + "x".repeat(256 * 1024)),
+    "Piped output was truncated",
   );
   assert(requests > 0, "CLI never contacted the provider");
   server.proc.kill("SIGTERM");

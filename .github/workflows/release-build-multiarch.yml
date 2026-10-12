@@ -48,6 +48,24 @@ jobs:
           claude_override: ${{ github.event.inputs.claude_version }}
           gemini_override: ${{ github.event.inputs.gemini_version }}
           opencode_override: ${{ github.event.inputs.opencode_version }}
+      - name: Resolve OpenCode source commit
+        id: opencode_source
+        env:
+          VERSION: ${{ steps.versions.outputs.opencode }}
+        run: |
+          dockerfile=dockerfiles/opencode/Dockerfile.node
+          pinned_version=$(sed -n 's/^ARG OPENCODE_VERSION=v//p' "$dockerfile" | head -1)
+          commit=$(sed -n 's/^ARG OPENCODE_COMMIT=//p' "$dockerfile")
+          if [[ "$VERSION" != "$pinned_version" ]]; then
+            ref="refs/tags/v$VERSION"
+            git check-ref-format "$ref"
+            # Prefer the peeled commit for annotated tags.
+            refs=$(git ls-remote --exit-code https://github.com/anomalyco/opencode.git "$ref" "$ref^{}")
+            commit=$(awk -v ref="$ref" '$2 == ref { tag=$1 } $2 == ref "^{}" { peeled=$1 }
+              END { print peeled ? peeled : tag }' <<< "$refs")
+          fi
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid OpenCode commit"; exit 1; }
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
       -
         name: "Set up QEMU"
         uses: docker/setup-qemu-action@v3
@@ -111,6 +129,7 @@ jobs:
           provenance: false
           build-args: |
             OPENCODE_VERSION=v${{ steps.versions.outputs.opencode }}
+            OPENCODE_COMMIT=${{ steps.opencode_source.outputs.commit }}
             TOOL_IMAGES_REVISION=${{ github.sha }}
           outputs: type=image,name=${{ env.REGISTRY }}/opencode,push-by-digest=true,name-canonical=true,push=true
       - name: "Verify OpenCode injection on every architecture"
@@ -124,11 +143,14 @@ jobs:
             digest="$OPENCODE_BINARY_DIGEST"
             case "$arch" in s390x|ppc64le) digest="$OPENCODE_NODE_DIGEST" ;; esac
             docker run --rm --platform "linux/$arch" --user 10001 \
-              --read-only --tmpfs /tmp:rw,exec,mode=1777 \
+              --network none --read-only --tmpfs /tmp:rw,exec,mode=1777 \
               -v "$PWD/tests:/validation:ro" \
               -e "OPENCODE_EXPECTED_VERSION=$OPENCODE_VERSION" \
               --entrypoint sh "$OPENCODE_IMAGE@$digest" \
               /validation/opencode-injection-smoke.sh
+            case "$arch" in
+              s390x|ppc64le) sh tests/opencode-workspace-smoke.sh "$OPENCODE_IMAGE@$digest" "$arch" ;;
+            esac
           done
       - name: "Publish OpenCode multiarch tags"
         env:
