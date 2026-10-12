@@ -1,6 +1,7 @@
 # che-ai-tool-images
 
-UBI10-based init container images that inject AI CLI tools into Eclipse Che DevWorkspaces.
+UBI-based injector images that install AI CLI tools into Eclipse Che DevWorkspaces.
+The OpenCode amd64/arm64 image uses UBI10; its s390x/ppc64le headless variants use UBI9.
 
 ## Background
 
@@ -12,7 +13,28 @@ The original idea of injecting CLI tools into DevWorkspaces via init containers 
 |------|---------|-------|---------------|
 | [Claude Code](https://claude.ai/code) | init | `quay.io/che-incubator/dashboard-ai/claude-code:next` | amd64, arm64 |
 | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | bundle | `quay.io/che-incubator/dashboard-ai/gemini-cli:next` | amd64, arm64, s390x, ppc64le |
-| [OpenCode](https://opencode.ai) | init (amd64, arm64) / bundle, headless (s390x, ppc64le) | `quay.io/che-incubator/dashboard-ai/opencode:next` | amd64, arm64, s390x, ppc64le |
+| [OpenCode](https://opencode.ai) | init | `quay.io/che-incubator/dashboard-ai/opencode:next` | amd64, arm64 |
+| [OpenCode (headless)](https://opencode.ai) | bundle | `quay.io/che-incubator/dashboard-ai/opencode:next` | s390x, ppc64le |
+
+### OpenCode headless release notes and requirements
+
+- s390x/ppc64le support `run`, `serve`, `models`, `providers`, version and help. Interactive
+  OpenTUI and the other upstream top-level commands, including `mcp`, `session`,
+  `export`, `import`, `stats` and `db`, are outside this port's scope.
+- amd64/arm64 retain the upstream CLI and the `init` injection pattern. s390x/ppc64le use
+  Node.js with a complete `bundle`; the architectures share the same image tags.
+- The supplied registry requires Eclipse Che Dashboard **7.122.0 or newer**, with
+  architecture filtering from [che-dashboard #1643](https://github.com/eclipse-che/che-dashboard/pull/1643).
+  OpenShift Dev Spaces **3.31.0** was used for native s390x validation. Architecture
+  detection must succeed; its fallback returns all entries and cannot select the
+  correct injection pattern. Older dashboards require an architecture-specific
+  registry containing only the applicable OpenCode entry.
+- The s390x/ppc64le workspace must provide a UBI9-compatible userspace: glibc **2.34+**,
+  compatible `libstdc++.so.6` and `libgcc_s.so.1`, a POSIX shell, and Git for project
+  operations. Node, the PTY and the watcher do not require a separate `libatomic`
+  install. Injector system libraries are not copied into the workspace. CI tests
+  a minimal UBI9 workspace with these packages and the public
+  Dev Spaces UDI (`quay.io/devspaces/udi-rhel9`). Alpine/musl workspaces are not supported.
 
 ---
 
@@ -78,11 +100,7 @@ events:
 
 The editor container must mount the `injected-tools` volume to access the tool at `/injected-tools/gemini-cli/bin/gemini`.
 
-### OpenCode
-
-The image is multi-arch but uses a different injection pattern per architecture.
-
-**amd64, arm64** (init, single binary):
+### OpenCode on amd64/arm64 (`init`)
 
 ```yaml
 components:
@@ -92,8 +110,8 @@ components:
   - name: opencode-injector
     container:
       image: quay.io/che-incubator/dashboard-ai/opencode:next
-      command: ["/bin/cp"]
-      args: ["/usr/local/bin/opencode", "/injected-tools/opencode"]
+      command: ["/bin/sh"]
+      args: ["-c", "cp /usr/local/bin/opencode /usr/local/bin/opencode-bin /injected-tools/"]
       memoryLimit: 1024Mi
       mountSources: false
       volumeMounts:
@@ -110,9 +128,12 @@ events:
     - install-opencode
 ```
 
-The editor container must mount the `injected-tools` volume to access the binary.
+The editor container must mount `injected-tools` at `/injected-tools`. Run
+`/injected-tools/opencode`; keep `opencode-bin` beside the launcher.
 
-**s390x, ppc64le** (bundle, headless CLI). `/usr/local/bin/opencode` is only a launcher script here; the Node.js runtime and native modules live in `/opt/opencode`, so copy the whole directory, as for Gemini CLI:
+### OpenCode on s390x/ppc64le (`bundle`)
+
+Copy the complete directory, including the private runtime and native dependencies:
 
 ```yaml
 components:
@@ -140,7 +161,10 @@ events:
     - install-opencode
 ```
 
-The editor container must mount the `injected-tools` volume to access the tool at `/injected-tools/opencode/bin/opencode`. The bundle is about 250 MB, which fits the 512Mi volume above. The interactive terminal UI (OpenTUI) is not available on these architectures.
+Mount the same volume in the editor and run `/injected-tools/opencode/bin/opencode`.
+For PATH-based access, add `/injected-tools/opencode/bin`. Keep Node in
+`/injected-tools/opencode/runtime/node` so injection does not shadow the editor's Node.
+Copying only `/usr/local/bin/opencode` leaves the required runtime behind.
 
 ---
 
@@ -150,7 +174,9 @@ The editor container must mount the `injected-tools` volume to access the tool a
 dockerfiles/
 ├── claude-code/Dockerfile
 ├── gemini-cli/Dockerfile
-└── opencode/Dockerfile, Dockerfile.node
+├── opencode/Dockerfile
+├── opencode/Dockerfile.node
+└── opencode-node/                 # headless adapter, dependency lock and model snapshot
 ```
 
 ---
@@ -160,6 +186,32 @@ dockerfiles/
 | Workflow | Trigger | What it does |
 |----------|---------|-------------|
 | `next-build-multiarch.yml` | Push to `main` | Single Quay.io login; builds and pushes all 3 images (gemini-cli and opencode also for s390x and ppc64le) |
+| `opencode-compatibility.yml` | PR, push, manual | Builds all four OpenCode architectures; tests s390x/ppc64le injection in separate workspace images with networking disabled |
+
+Before promoting `next` or `latest`, both publishing workflows test the image
+digests on all four architectures. For s390x and ppc64le they also check that the
+injector defaults to UID 10001 and run its bundle in both workspace images.
+The acceptance suite runs in CI, outside `docker build`.
+
+### Updating the headless build inputs
+
+`Dockerfile.node` pins the base image indexes, the OpenCode source commit and the
+expected Node archive SHA256 for each architecture. When updating the default,
+update the version in both OpenCode Dockerfiles and the pinned commit together.
+A manual release with a different `opencode_version` resolves its exact upstream
+Git tag to a commit before building. The build verifies the source package version.
+The package lock records the Node adapter's dependencies. OS package repositories
+remain external build inputs; these pins do not guarantee bit-for-bit identical images.
+
+The models.dev catalog is a compressed snapshot in `dockerfiles/opencode-node/`,
+verified in a separate build layer and passed through `MODELS_DEV_API_JSON`. Builds
+do not contact the live catalog endpoint. This snapshot was captured on 2026-11-11;
+upstream amd64/arm64 release archives may embed a different catalog revision.
+Its MIT license is retained in the image as `LICENSE.models.dev`.
+For pull requests, the amd64 compatibility job prints a sorted diff of provider
+URLs and npm packages, including per-model overrides, against the PR base.
+To refresh it deliberately, fetch `https://models.dev/api.json`, validate the JSON,
+compress it with `gzip -n`, and update `models.dev.sha256` with `sha256sum`.
 
 ### Required Secrets
 

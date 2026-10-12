@@ -7,15 +7,19 @@ on:
       - 'dockerfiles/opencode/**'
       - 'dockerfiles/opencode-node/**'
       - 'tests/opencode-*'
+      - 'tests/Dockerfile.opencode-workspace'
       - 'registry.json'
       - '.github/workflows/*'
+      - '.github/actions/resolve-versions/action.yml'
   pull_request:
     paths:
       - 'dockerfiles/opencode/**'
       - 'dockerfiles/opencode-node/**'
       - 'tests/opencode-*'
+      - 'tests/Dockerfile.opencode-workspace'
       - 'registry.json'
       - '.github/workflows/*'
+      - '.github/actions/resolve-versions/action.yml'
 
 permissions:
   contents: read
@@ -29,6 +33,32 @@ jobs:
         arch: [amd64, arm64, s390x, ppc64le]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Show models.dev provider URL and package changes
+        if: github.event_name == 'pull_request' && matrix.arch == 'amd64'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          catalog=dockerfiles/opencode-node/models.dev.json.gz
+          git rev-parse --verify "$BASE_SHA^{commit}" >/dev/null
+          routes() {
+            gzip -dc | jq -c '
+              to_entries[] | .key as $provider |
+              ({provider: $provider, id: .value.id, api: .value.api, npm: .value.npm},
+               (.value.models | to_entries[] |
+                select(.value.provider | has("api") or has("npm")) |
+                {provider: $provider, model: .key, id: .value.id,
+                 api: .value.provider.api, npm: .value.provider.npm}))
+            ' | LC_ALL=C sort
+          }
+          : > "$RUNNER_TEMP/routes.before"
+          if git cat-file -e "$BASE_SHA:$catalog" 2>/dev/null; then
+            git show "$BASE_SHA:$catalog" | routes > "$RUNNER_TEMP/routes.before"
+          fi
+          routes < "$catalog" > "$RUNNER_TEMP/routes.after"
+          diff -U0 "$RUNNER_TEMP/routes.before" "$RUNNER_TEMP/routes.after" || test "$?" -eq 1
       - name: Resolve versions
         id: versions
         uses: ./.github/actions/resolve-versions
@@ -70,11 +100,16 @@ jobs:
           OPENCODE_VERSION: ${{ steps.versions.outputs.opencode }}
         run: |
           docker run --rm --platform "linux/$ARCH" --user 10001 \
-            --read-only --tmpfs /tmp:rw,exec,mode=1777 \
+            --network none --read-only --tmpfs /tmp:rw,exec,mode=1777 \
             -v "$PWD/tests:/validation:ro" \
             -e "OPENCODE_EXPECTED_VERSION=$OPENCODE_VERSION" \
             --entrypoint sh "opencode-compatibility:$ARCH" \
             /validation/opencode-injection-smoke.sh
+      - name: Check the bundle in separate workspace images
+        if: matrix.arch == 's390x' || matrix.arch == 'ppc64le'
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: sh tests/opencode-workspace-smoke.sh "opencode-compatibility:$ARCH" "$ARCH"
       - name: Export the validated image
         env:
           ARCH: ${{ matrix.arch }}

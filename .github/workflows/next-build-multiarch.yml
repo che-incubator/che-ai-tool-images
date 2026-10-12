@@ -108,11 +108,14 @@ jobs:
             digest="$OPENCODE_BINARY_DIGEST"
             case "$arch" in s390x|ppc64le) digest="$OPENCODE_NODE_DIGEST" ;; esac
             docker run --rm --platform "linux/$arch" --user 10001 \
-              --read-only --tmpfs /tmp:rw,exec,mode=1777 \
+              --network none --read-only --tmpfs /tmp:rw,exec,mode=1777 \
               -v "$PWD/tests:/validation:ro" \
               -e "OPENCODE_EXPECTED_VERSION=$OPENCODE_VERSION" \
               --entrypoint sh "$OPENCODE_IMAGE@$digest" \
               /validation/opencode-injection-smoke.sh
+            case "$arch" in
+              s390x|ppc64le) sh tests/opencode-workspace-smoke.sh "$OPENCODE_IMAGE@$digest" "$arch" ;;
+            esac
           done
       - name: "Publish OpenCode multiarch tags"
         env:

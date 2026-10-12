@@ -20,6 +20,26 @@ globalThis.Bun = {
   },
 };
 
+// A consumer such as head can close the pipe before the command finishes.
+const outputs = [process.stdout, process.stderr];
+for (const stream of outputs) {
+  stream.on("error", (error: NodeJS.ErrnoException) => {
+    if (error.code !== "EPIPE") process.exitCode ||= 1;
+  });
+}
+
+function drain(stream: NodeJS.WriteStream) {
+  return new Promise<void>((resolve) => {
+    if (!stream.writable) return resolve();
+    // Bound shutdown if a consumer leaves its pipe open but stops reading.
+    const timer = setTimeout(resolve, 10_000);
+    stream.write("", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
 // Load upstream command handlers after initializing the Node compatibility layer.
 const { default: yargs } = await import("yargs");
 const { hideBin } = await import("yargs/helpers");
@@ -33,6 +53,7 @@ const { InstallationVersion } = await import(
 
 const cli = yargs(hideBin(process.argv))
   .scriptName("opencode")
+  .exitProcess(false)
   .parserConfiguration({ "populate--": true })
   .wrap(100)
   .help("help", "show help")
@@ -73,6 +94,7 @@ try {
   console.error(error instanceof Error ? error.message : String(error));
   process.exitCode = 1;
 } finally {
-  // Match upstream CLI cleanup and preserve command failures as nonzero exits.
+  // Upstream global services keep Node alive after command cleanup.
+  await Promise.allSettled(outputs.map(drain));
   process.exit(process.exitCode ?? 0);
 }
